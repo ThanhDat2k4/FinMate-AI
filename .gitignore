@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.aws-sam/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env*
+!.env.example
+samconfig.toml
+*.log
+*.zip
+.vscode/

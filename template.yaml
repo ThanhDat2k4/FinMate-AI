@@ -1,0 +1,605 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: FinMate AI - Singapore serverless stack
+
+Parameters:
+  AppOrigin:
+    Type: String
+    Default: http://localhost:5175
+    AllowedPattern: 'https://[A-Za-z0-9.-]+(:[0-9]+)?|http://localhost:5175'
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email for system alarms.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Globals:
+  Function:
+    CodeUri: backend/
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    LoggingConfig:
+      LogGroup: !Ref LambdaLogs
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref ExpenseTable
+        BUCKET_NAME: !Sub 'finmate-v5-${AWS::AccountId}-${AWS::Region}'
+        SNS_TOPIC_ARN: !Ref AlertTopic
+        FRONTEND_ORIGIN: !Ref AppOrigin
+        BEDROCK_MODEL_ID: apac.amazon.nova-lite-v1:0
+
+Resources:
+  ExpenseTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+        - { AttributeName: GSI2PK, AttributeType: S }
+        - { AttributeName: GSI2SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: GSI2
+          KeySchema:
+            - { AttributeName: GSI2PK, KeyType: HASH }
+            - { AttributeName: GSI2SK, KeyType: RANGE }
+          Projection: { ProjectionType: KEYS_ONLY }
+      TimeToLiveSpecification:
+        Enabled: true
+        AttributeName: ttl
+
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: [ReceiptUploadPermission, VoiceUploadPermission]
+    Properties:
+      BucketName: !Sub 'finmate-v5-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: [Content-Type]
+            AllowedMethods: [POST]
+            AllowedOrigins: [!Ref AppOrigin]
+            MaxAge: 300
+      LifecycleConfiguration:
+        Rules:
+          - { Id: ExpireReceipts, Status: Enabled, Prefix: receipts/, ExpirationInDays: 180 }
+          - { Id: ExpireVoice, Status: Enabled, Prefix: voices/, ExpirationInDays: 180 }
+          - { Id: ExpireTranscripts, Status: Enabled, Prefix: transcripts/, ExpirationInDays: 7 }
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:Post
+            Function: !GetAtt ReceiptFunction.Arn
+            Filter:
+              S3Key:
+                Rules: [{ Name: prefix, Value: receipts/ }]
+          - Event: s3:ObjectCreated:Post
+            Function: !GetAtt StartVoiceFunction.Arn
+            Filter:
+              S3Key:
+                Rules: [{ Name: prefix, Value: voices/ }]
+
+  ReceiptUploadPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReceiptFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}'
+
+  VoiceUploadPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref StartVoiceFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}'
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+
+  SystemAlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+
+  SystemAlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref SystemAlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      UsernameConfiguration: { CaseSensitive: false }
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireUppercase: false
+          RequireSymbols: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-web'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+
+  FinMateApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      StageName: prod
+      EndpointConfiguration: REGIONAL
+      Cors:
+        AllowMethods: "'GET,POST,PUT,PATCH,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,Idempotency-Key'"
+        AllowOrigin: !Sub "'${AppOrigin}'"
+      GatewayResponses:
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${AppOrigin}'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !Sub "'${AppOrigin}'"
+      Auth:
+        DefaultAuthorizer: CognitoAuth
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuth:
+            UserPoolArn: !GetAtt UserPool.Arn
+
+  LambdaLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/finmate/${AWS::StackName}'
+      RetentionInDays: 14
+
+  BedrockInferencePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/apac.amazon.nova-lite-v1:0'
+          - Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/amazon.nova-lite-v1:0'
+            Condition:
+              ArnEquals:
+                bedrock:InferenceProfileArn: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/apac.amazon.nova-lite-v1:0'
+
+  MediaUploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.generate_upload_url.lambda_handler_v5
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/receipts/*'
+                - !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/voices/*'
+      Events:
+        Upload:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /upload-url, Method: post }
+
+  TextExpenseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.text_expense.lambda_handler_v5
+      Policies:
+        - !Ref BedrockInferencePolicy
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt ExpenseTable.Arn
+      Events:
+        Parse:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /expenses/text, Method: post }
+
+  ExpenseCrudFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.expense_crud.lambda_handler_v5
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertTopic
+      Events:
+        Health:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FinMateApi
+            Path: /health
+            Method: get
+            Auth: { Authorizer: NONE }
+        List:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /expenses, Method: get }
+        Add:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /expenses, Method: post }
+        Edit:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: '/expenses/{sk}', Method: patch }
+        Remove:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: '/expenses/{sk}', Method: delete }
+
+  JobsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.jobs.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertTopic
+      Events:
+        Read:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: '/jobs/{jobId}', Method: get }
+        Confirm:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: '/jobs/{jobId}/confirm', Method: post }
+        Discard:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: '/jobs/{jobId}/discard', Method: post }
+
+  BudgetIncomeCategoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.budget_income_category.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertTopic
+      Events:
+        GetBudget:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /budget, Method: get }
+        SetBudget:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /budget, Method: put }
+        GetIncome:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /income, Method: get }
+        AddIncome:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /income, Method: post }
+        DeleteIncome:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: '/income/{sk}', Method: delete }
+        GetCategories:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /categories, Method: get }
+        AddCategory:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /categories, Method: post }
+        DeleteCategory:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: '/categories/{id}', Method: delete }
+
+  SummaryExportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.summary_export.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query]
+              Resource: !GetAtt ExpenseTable.Arn
+      Events:
+        Summary:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /summary, Method: get }
+        Export:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /export, Method: get }
+        WeeklyTrends:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /trends/weekly, Method: get }
+
+  MeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.me.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: sns:Subscribe
+              Resource: !Ref AlertTopic
+              Condition:
+                StringEquals:
+                  sns:Protocol: email
+      Events:
+        GetProfile:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /me, Method: get }
+        SetProfile:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /me, Method: put }
+
+  NotificationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.notifications.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Query, dynamodb:UpdateItem]
+              Resource: !GetAtt ExpenseTable.Arn
+      Events:
+        List:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /notifications, Method: get }
+        MarkRead:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /notifications/read, Method: post }
+
+  AccountDeleteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-account-delete'
+      Handler: handlers.account_delete.lambda_handler
+      Timeout: 120
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref UserPool
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Query, dynamodb:BatchWriteItem]
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}'
+              Condition:
+                StringLike:
+                  s3:prefix: ['receipts/*', 'voices/*']
+            - Effect: Allow
+              Action: s3:DeleteObject
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/receipts/*'
+                - !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/voices/*'
+                - !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/transcripts/*'
+            - Effect: Allow
+              Action: cognito-idp:AdminDeleteUser
+              Resource: !GetAtt UserPool.Arn
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-account-delete'
+      Events:
+        Delete:
+          Type: Api
+          Properties: { RestApiId: !Ref FinMateApi, Path: /account/delete, Method: post }
+
+  ReceiptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.receipt_processor.lambda_handler
+      Timeout: 60
+      Policies:
+        - !Ref BedrockInferencePolicy
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/receipts/*'
+            - Effect: Allow
+              Action: textract:AnalyzeExpense
+              Resource: '*'
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt ExpenseTable.Arn
+
+  StartVoiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.start_transcribe.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/voices/*'
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/transcripts/*'
+            - Effect: Allow
+              Action: transcribe:StartTranscriptionJob
+              Resource: !Sub 'arn:${AWS::Partition}:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/fm__*'
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt ExpenseTable.Arn
+
+  TranscriptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.process_transcript.lambda_handler
+      Timeout: 60
+      Policies:
+        - !Ref BedrockInferencePolicy
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub 'arn:${AWS::Partition}:s3:::finmate-v5-${AWS::AccountId}-${AWS::Region}/transcripts/*'
+            - Effect: Allow
+              Action: transcribe:GetTranscriptionJob
+              Resource: !Sub 'arn:${AWS::Partition}:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/fm__*'
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt ExpenseTable.Arn
+      Events:
+        Completed:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.transcribe]
+              detail-type: [Transcribe Job State Change]
+              detail:
+                TranscriptionJobName: [{ prefix: 'fm__' }]
+                TranscriptionJobStatus: [COMPLETED]
+
+  TranscribeFailedFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.process_transcript.failed_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: transcribe:GetTranscriptionJob
+              Resource: !Sub 'arn:${AWS::Partition}:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/fm__*'
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt ExpenseTable.Arn
+      Events:
+        Failed:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.transcribe]
+              detail-type: [Transcribe Job State Change]
+              detail:
+                TranscriptionJobName: [{ prefix: 'fm__' }]
+                TranscriptionJobStatus: [FAILED]
+
+  WeeklyAdvisorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.weekly_advisor.lambda_handler_v5
+      Timeout: 120
+      Policies:
+        - !Ref BedrockInferencePolicy
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource:
+                - !GetAtt ExpenseTable.Arn
+                - !Sub '${ExpenseTable.Arn}/index/GSI1'
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertTopic
+      Events:
+        WeeklySchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub '${AWS::StackName}-weekly'
+            ScheduleExpression: 'cron(0 20 ? * SUN *)'
+            ScheduleExpressionTimezone: Asia/Ho_Chi_Minh
+            FlexibleTimeWindow: { Mode: 'OFF' }
+            Input: '{"scheduledTime":"<aws.scheduler.scheduled-time>"}'
+
+  DailyReminderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.daily_reminder.lambda_handler
+      Timeout: 120
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource:
+                - !GetAtt ExpenseTable.Arn
+                - !Sub '${ExpenseTable.Arn}/index/GSI2'
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:ConditionCheckItem]
+              Resource: !GetAtt ExpenseTable.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertTopic
+      Events:
+        DailySchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: finmate-daily-reminder
+            ScheduleExpression: 'cron(0 21 * * ? *)'
+            ScheduleExpressionTimezone: Asia/Ho_Chi_Minh
+            FlexibleTimeWindow: { Mode: 'OFF' }
+            Input: '{"scheduledTime":"<aws.scheduler.scheduled-time>"}'
+
+  TextErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: FinMate v5 text Lambda recorded an unhandled error within five minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TextExpenseFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref SystemAlarmTopic], !Ref AWS::NoValue]
+
+Outputs:
+  ApiEndpoint:
+    Value: !Sub 'https://${FinMateApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod'
+  UserPoolId: { Value: !Ref UserPool }
+  UserPoolClientId: { Value: !Ref UserPoolClient }
+  BucketName: { Value: !Ref MediaBucket }
+  TableName: { Value: !Ref ExpenseTable }
